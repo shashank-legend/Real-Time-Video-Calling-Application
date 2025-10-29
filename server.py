@@ -40,7 +40,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Qt, Slot
 from PySide6.QtGui import QColor
 
 # --- Configuration ---
-HOST = '192.168.100.3'  # Listen on all available network interfaces
+HOST = '192.168.100.2'  # Listen on all available network interfaces
 TCP_COMMAND_PORT = 5000
 TCP_FILE_PORT = 5001
 UDP_AUDIO_PORT = 5002
@@ -395,25 +395,54 @@ class VideoProtocol(ServerProtocol, asyncio.DatagramProtocol):
         except Exception as e:
             log.error(f"Error in VideoProtocol.datagram_received: {e}", exc_info=True)
 
+# --- (This code replaces the old FileTransferProtocol class in server.py) ---
+
 class FileTransferProtocol(asyncio.Protocol):
     """
-    Handles Module 5: File Sharing (TCP).
-    This runs on a separate port (5001) for high-speed transfers.
+    Handles Module 5: File Sharing (TCP) on port 5001.
+    
+    This protocol implements a state machine to handle the
+    size-prefixed chunking protocol used by the client.
+    
+    Client Upload Protocol:
+    1. Client sends header: [Mode (1 byte 'U')][File_ID (36 bytes)]
+    2. Client sends file size: [File Size (8 bytes, !Q)]
+    3. Client sends in a loop: [Chunk Size (4 bytes, !I)][Chunk Data (...)]
+    4. Server sends ack: [b'1']
+    
+    Client Download Protocol:
+    1. Client sends header: [Mode (1 byte 'D')][File_ID (36 bytes)]
+    2. Server sends file size: [File Size (8 bytes, !Q)]
+    3. Server sends in a loop: [Chunk Size (4 bytes, !I)][Chunk Data (...)]
+    4. Client sends ack: [b'1']
     """
     def __init__(self, server_state):
         self.server_state = server_state
-        self.state = "INIT" # INIT, UPLOAD, DOWNLOAD
+        self.transport = None
+        self.client_info = "Unknown"
+        self.buffer = b''
+        self._running = True
+
+        # --- FIX: Added state machine variables ---
+        self.state = "WAIT_HEADER"
         self.file_id = None
+        self.file_info = None
         self.file_handle = None
+        
+        # For UPLOAD
         self.file_size = 0
         self.bytes_received = 0
-        self.client_info = "Unknown" # For logging
+        self.expected_chunk_size = 0
+        
+        # For DOWNLOAD
+        self.download_task = None
+        
+        log.debug("FileTransferProtocol initialized")
 
     def connection_made(self, transport):
         self.transport = transport
         self.client_info = transport.get_extra_info('peername')
         log.info(f"File connection from {self.client_info} on port {TCP_FILE_PORT}")
-        self.state = "WAIT_HEADER"
         # Set a 5-second timeout to receive the header
         self.timeout_handle = asyncio.get_running_loop().call_later(
             5, self.check_timeout
@@ -424,68 +453,168 @@ class FileTransferProtocol(asyncio.Protocol):
             log.warning(f"File connection from {self.client_info} timed out waiting for header.")
             self.transport.close()
 
+    def connection_lost(self, exc):
+        if self.state == "UPLOADING" and self.file_handle:
+            self.file_handle.close()
+            if self.bytes_received < self.file_size:
+                log.warning(f"File upload for {self.file_id} was incomplete.")
+                # TODO: Delete the partial file
+        
+        if self.download_task:
+            self.download_task.cancel()
+            
+        self._running = False
+        log.debug(f"File connection closed from {self.client_info}")
+
     def data_received(self, data):
         self.timeout_handle.cancel() # Received data, cancel timeout
-        
+        if not self._running:
+            return
+            
         try:
-            if self.state == "WAIT_HEADER":
-                # Header: [Mode (1 byte: U or D)][File_ID (36 bytes)]
-                mode = data[:1].decode('utf-8')
-                self.file_id = data[1:37].decode('utf-8')
+            self.buffer += data
+            # --- FIX: Process buffer as a state machine ---
+            while self._running and self.buffer:
                 
-                file_info = self.server_state.get_file_info(self.file_id)
-                if not file_info:
-                    log.error(f"File ID {self.file_id} not found for {self.client_info}")
-                    self.transport.close()
-                    return
+                if self.state == "WAIT_HEADER":
+                    if len(self.buffer) < 37:
+                        break # Not enough data for header
+                    
+                    header = self.buffer[:37]
+                    self.buffer = self.buffer[37:]
+                    mode = header[:1].decode('utf-8')
+                    self.file_id = header[1:].decode('utf-8')
+                    
+                    self.file_info = self.server_state.get_file_info(self.file_id)
+                    if not self.file_info:
+                        log.error(f"File ID {self.file_id} not found for {self.client_info}")
+                        self.transport.close()
+                        return
 
-                if mode == "U":
-                    log.info(f"Receiving file '{file_info['filename']}' ({self.file_id}) from {self.client_info}")
-                    self.state = "UPLOADING"
-                    self.file_handle = open(file_info['filepath'], 'wb')
-                    self.file_size = file_info['size']
+                    if mode == "U":
+                        log.info(f"Receiving file '{self.file_info['filename']}' ({self.file_id}) from {self.client_info}")
+                        self.state = "UPLOAD_WAIT_FILESIZE"
+                    
+                    elif mode == "D":
+                        log.info(f"Sending file '{self.file_info['filename']}' ({self.file_id}) to {self.client_info}")
+                        self.state = "DOWNLOADING"
+                        self.download_task = asyncio.create_task(self.start_download())
+                    
+                    else:
+                        log.error(f"Invalid file transfer mode '{mode}' from {self.client_info}")
+                        self.transport.close()
+                        return
+                
+                elif self.state == "UPLOAD_WAIT_FILESIZE":
+                    if len(self.buffer) < 8:
+                        break # Not enough data
+                    
+                    self.file_size = struct.unpack('!Q', self.buffer[:8])[0]
+                    self.buffer = self.buffer[8:]
                     self.bytes_received = 0
-                    # Check if there's any file data in this first packet
-                    remaining_data = data[37:]
-                    if remaining_data:
-                        self.process_upload_chunk(remaining_data)
+                    
+                    if self.file_size != self.file_info['size']:
+                        log.error(f"File size mismatch for {self.file_id}. Expected {self.file_info['size']}, client says {self.file_size}")
+                        self.transport.close()
+                        return
+                        
+                    self.file_handle = open(self.file_info['filepath'], 'wb')
+                    self.state = "UPLOAD_WAIT_CHUNK_SIZE"
                 
-                elif mode == "D":
-                    log.info(f"Sending file '{file_info['filename']}' ({self.file_id}) to {self.client_info}")
-                    self.state = "DOWNLOADING"
-                    self.start_download(file_info['filepath'])
+                elif self.state == "UPLOAD_WAIT_CHUNK_SIZE":
+                    if len(self.buffer) < 4:
+                        break # Not enough data
+                    
+                    self.expected_chunk_size = struct.unpack('!I', self.buffer[:4])[0]
+                    self.buffer = self.buffer[4:]
+                    self.state = "UPLOAD_WAIT_CHUNK_DATA"
                 
+                elif self.state == "UPLOAD_WAIT_CHUNK_DATA":
+                    if len(self.buffer) < self.expected_chunk_size:
+                        break # Not enough data
+                    
+                    chunk_data = self.buffer[:self.expected_chunk_size]
+                    self.buffer = self.buffer[self.expected_chunk_size:]
+                    
+                    self.file_handle.write(chunk_data)
+                    self.bytes_received += len(chunk_data)
+                    
+                    if self.bytes_received >= self.file_size:
+                        # --- UPLOAD COMPLETE ---
+                        self.file_handle.close()
+                        self.file_handle = None
+                        self.transport.write(b'1') # Send acknowledgment
+                        log.info(f"File upload complete for {self.file_id} from {self.client_info}")
+                        # Notify command server to broadcast
+                        self.server_state.finalize_file_upload(self.file_id)
+                        self.state = "COMPLETE"
+                        self.transport.close() # Close connection
+                        
+                    else:
+                        # Wait for next chunk
+                        self.state = "UPLOAD_WAIT_CHUNK_SIZE"
+                
+                elif self.state == "DOWNLOADING":
+                    # Waiting for download task to complete
+                    # Any data received here is unexpected
+                    log.warning(f"Unexpected data from {self.client_info} during download.")
+                    self.buffer = b'' # Discard
+                    break
+                    
+                elif self.state == "DOWNLOAD_WAIT_ACK":
+                    if len(self.buffer) >= 1:
+                        if self.buffer.startswith(b'1'):
+                            log.info(f"Client acknowledged download for {self.file_id}")
+                        self.transport.close()
+                        break
+                    
+                elif self.state == "COMPLETE":
+                    self._running = False
+                    break
+                    
                 else:
-                    log.error(f"Invalid file transfer mode '{mode}' from {self.client_info}")
-                    self.transport.close()
+                    break # No valid state, wait for more data
 
-            elif self.state == "UPLOADING":
-                self.process_upload_chunk(data)
-                
         except Exception as e:
             log.error(f"Error in FileTransferProtocol.data_received: {e}", exc_info=True)
+            if self.file_handle:
+                self.file_handle.close()
             self.transport.close()
+            self._running = False
 
-    def process_upload_chunk(self, data):
-        self.bytes_received += len(data)
-        self.file_handle.write(data)
-        
-        if self.bytes_received >= self.file_size:
-            log.info(f"File upload complete for {self.file_id} from {self.client_info}")
-            self.file_handle.close()
-            self.transport.close()
-            # Notify command server to broadcast
-            self.server_state.finalize_file_upload(self.file_id)
-
-    def start_download(self, filepath):
+    async def start_download(self):
+        """
+        --- FIX: This method now sends data in the
+        [size][chunk_size][chunk]... protocol.
+        """
+        filepath = self.file_info['filepath']
         try:
+            file_size = os.path.getsize(filepath)
+            
+            # 1. Send file size (8 bytes)
+            self.transport.write(struct.pack('!Q', file_size))
+            await self.transport.drain()
+            
             with open(filepath, 'rb') as f:
                 while True:
                     chunk = f.read(65536) # 64KB chunks
                     if not chunk:
                         break
+                    
+                    # 2. Send chunk size (4 bytes)
+                    self.transport.write(struct.pack('!I', len(chunk)))
+                    
+                    # 3. Send chunk
                     self.transport.write(chunk)
+                    
+                    await self.transport.drain() # Wait for buffer to clear
+            
+            # 4. Wait for client acknowledgment
+            self.state = "DOWNLOAD_WAIT_ACK"
             log.info(f"File download complete for {self.file_id} to {self.client_info}")
+
+        except asyncio.CancelledError:
+            log.info(f"Download task for {self.file_id} cancelled.")
             self.transport.close()
         except FileNotFoundError:
             log.error(f"Could not find file {filepath} for download.")
@@ -493,6 +622,8 @@ class FileTransferProtocol(asyncio.Protocol):
         except Exception as e:
             log.error(f"Error sending file {filepath}: {e}", exc_info=True)
             self.transport.close()
+            
+# --- (End of replacement class) ---
 
     def connection_lost(self, exc):
         if self.state == "UPLOADING" and self.file_handle:
@@ -1142,4 +1273,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
