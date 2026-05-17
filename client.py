@@ -84,7 +84,7 @@ except ImportError:
 
 
 # --- Protocol Constants (must match server.py) ---
-HOST = '192.168.100.2'  # Connect to localhost by default. CHANGE TO SERVER'S LAN IP
+HOST = '172.17.99.41'  # Connect to localhost by default. CHANGE TO SERVER'S LAN IP
 TCP_COMMAND_PORT = 5000
 TCP_FILE_PORT = 5001
 UDP_AUDIO_PORT = 5002  # Server's audio port
@@ -126,6 +126,7 @@ class MessageType(IntEnum):
     FILE_TRANSFER_NOTIFY_BROADCAST = 401
     FILE_DOWNLOAD_REQUEST = 402  # This is a client->server request
     FILE_UPLOAD_START_RESPONSE = 404 # Server->client: OK to upload
+    FILE_DOWNLOAD_START_REQUEST = 405
     FILE_DOWNLOAD_START_RESPONSE = 406 # Server->client: OK to download
     FILE_TRANSFER_ERROR = 407
 
@@ -564,13 +565,38 @@ class NetworkClient(QThread):
     def stop(self):
         """Stops the network thread."""
         log.info("Stopping network thread...")
-        self._running = False
+        self._running = False # Signal loops to stop
+
         if self._loop and self._loop.is_running():
-            # Post a dummy message to wake up the sender loop
-            self.post_message(MessageType.HEARTBEAT, {}) 
-            # Schedule the loop to stop from its own thread
-            self._loop.call_soon_threadsafe(self._loop.stop)
-        self.wait() # Wait for the thread to finish
+            # Schedule the graceful shutdown from within the loop's thread
+            self._loop.call_soon_threadsafe(self.schedule_shutdown)
+        
+        # Wait for the thread to finish
+        self.wait()
+    
+    def schedule_shutdown(self):
+        """Tasks to be run on the asyncio thread to stop it."""
+        try:
+            # 1. Cancel the heartbeat
+            if self._heartbeat_timer:
+                self._heartbeat_timer.cancel()
+            
+            # 2. Wake up the sender loop so it can see _running=False
+            try:
+                self._message_queue.put_nowait((MessageType.HEARTBEAT, {}))
+            except asyncio.QueueFull:
+                log.warning("Could not post dummy message to sender, queue full.")
+
+            # 3. Close the writer. This will cause the receiver_loop
+            #    to get an error and unblock, see _running=False, and exit.
+            if self._writer and not self._writer.is_closing():
+                self._writer.close()
+                
+            # We don't call loop.stop(). We let main_loop() exit
+            # its gather() naturally, which lets run_until_complete() finish.
+            
+        except Exception as e:
+            log.error(f"Error during schedule_shutdown: {e}")
 
 # --- Module 3: Screen Capture Thread ---
 if mss:
@@ -635,10 +661,11 @@ class FileTransferThread(QThread):
     Handles a single file upload or download in a separate thread
     on the dedicated file transfer port (5001).
     """
-    transfer_complete = Signal(str) # file_id
+    # FIX: Changed transfer_complete to send (file_id, mode)
+    transfer_complete = Signal(str, str) # file_id, mode
     transfer_error = Signal(str, str) # file_id, error_message
     transfer_progress = Signal(int) # percentage
-    
+
     def __init__(self, mode, host, port, file_id, filepath):
         super().__init__()
         self.mode = mode # "UPLOAD" or "DOWNLOAD"
@@ -654,16 +681,17 @@ class FileTransferThread(QThread):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.connect((self.host, self.port))
-            
+
             # Send the header: [Mode (1 byte)][File_ID (36 bytes)]
-            header = f"{self.mode[0]}{self.file_id}".encode('utf-8')
+            # Always send fixed 37 bytes: 1 byte mode + 36 ASCII ID
+            header = f"{self.mode[0]}{self.file_id}".encode('ascii', 'ignore')[:37].ljust(37, b' ')
             s.sendall(header)
-            
+
             if self.mode == "UPLOAD":
                 self.run_upload(s)
             elif self.mode == "DOWNLOAD":
                 self.run_download(s)
-                
+
         except ConnectionRefusedError:
             log.error(f"File server connection refused at {self.host}:{self.port}")
             self.transfer_error.emit(self.file_id, "Connection refused.")
@@ -681,18 +709,27 @@ class FileTransferThread(QThread):
             with open(self.filepath, 'rb') as f:
                 file_size = os.path.getsize(self.filepath)
                 bytes_sent = 0
+
+                # 1. Send total file size (8 bytes, !Q = unsigned long long)
+                log.debug(f"Uploading file: sending size {file_size}")
+                sock.sendall(struct.pack('!Q', file_size))
+
                 while self._running:
                     chunk = f.read(65536) # 64KB chunks
                     if not chunk:
                         break
-                    sock.sendall(chunk)
+
+                    sock.sendall(chunk) # 2. Send chunk data
+
                     bytes_sent += len(chunk)
-                    progress = int((bytes_sent / file_size) * 100)
-                    self.transfer_progress.emit(progress)
-                    
+                    if file_size > 0:
+                        progress = int((bytes_sent / file_size) * 100)
+                        self.transfer_progress.emit(progress)
+
             if self._running:
-                self.transfer_complete.emit(self.file_id)
-                
+                log.info(f"File upload complete for {self.file_id}. Sent {bytes_sent} bytes.")
+                self.transfer_complete.emit(self.file_id, "UPLOAD")
+
         except FileNotFoundError:
             self.transfer_error.emit(self.file_id, "Local file not found.")
         except Exception as e:
@@ -700,19 +737,36 @@ class FileTransferThread(QThread):
 
     def run_download(self, sock):
         try:
+            # 1. Read total file size (8 bytes)
+            file_size_bytes = sock.recv(8)
+            if len(file_size_bytes) < 8:
+                raise ConnectionError("Server disconnected while sending file size.")
+            file_size = struct.unpack('!Q', file_size_bytes)[0]
+            bytes_received = 0
+            log.debug(f"Downloading file: expecting size {file_size}")
+
             with open(self.filepath, 'wb') as f:
-                # We don't know the file size, so we can't show progress
-                # (unless server sends it, which is a protocol enhancement)
-                self.transfer_progress.emit(50) # Show generic "in-progress"
-                while self._running:
-                    chunk = sock.recv(65536) # 64KB chunks
+                while self._running and bytes_received < file_size:
+
+                    # 2. Calculate remaining bytes and read
+                    remaining = file_size - bytes_received
+                    to_read = min(remaining, 65536)
+
+                    chunk = sock.recv(to_read)
                     if not chunk:
-                        break
+                        raise ConnectionError("Server disconnected while sending chunk data.")
+
                     f.write(chunk)
-            
+                    bytes_received += len(chunk)
+
+                    if file_size > 0:
+                        progress = int((bytes_received / file_size) * 100)
+                        self.transfer_progress.emit(progress)
+
             if self._running:
-                self.transfer_complete.emit(self.file_id)
-                
+                log.info(f"File download complete for {self.file_id}. Received {bytes_received} bytes.")
+                self.transfer_complete.emit(self.file_id, "DOWNLOAD")
+
         except Exception as e:
             self.transfer_error.emit(self.file_id, f"Download error: {e}")
 
@@ -1187,6 +1241,7 @@ class MainConferencePage(QWidget):
         files_tab = QWidget()
         files_layout = QVBoxLayout(files_tab)
         self.file_list_widget = QListWidget()
+        self.file_list_widget.itemDoubleClicked.connect(self.request_file_download)
         self.file_list_widget.setToolTip("Double-click a file to download")
         self.upload_button = QPushButton("Upload File")
         self.upload_button.setObjectName("UploadButton")
@@ -1346,21 +1401,34 @@ class MainConferencePage(QWidget):
         item.setData(Qt.ItemDataRole.UserRole, file_id) # Store file_id
         self.file_list_widget.addItem(item)
 
-    @Slot(str)
-    def set_presenter(self, username):
+    # ---
+    # --- FIX 1: MODIFIED set_presenter
+    # ---
+    @Slot(str, bool)
+    def set_presenter(self, username, is_me):
         """Switch to screen share view."""
-        self.presenter_label.setText(f"Receiving screen from {username}")
+        
+        if is_me:
+            self.presenter_label.setText("You are presenting")
+        else:
+            self.presenter_label.setText(f"Receiving screen from {username}")
+            
         self.presenter_label.show()
         self.screen_share_display.setText("") # Clear placeholder
         self.stage_stack.setCurrentWidget(self.screen_share_page)
         
-        if username != "You (Presenting)":
+        if not is_me:
+            # Someone else is presenting. Disable our button.
             self.share_button.setDisabled(True)
-            self.share_button.setToolTip("Someone else is presenting")
-            self.share_button.setToolTip("Stop Sharing")
+            self.share_button.setToolTip(f"{username} is presenting")
         else:
-            # We are the presenter
+            # We are the presenter.
+            self.share_button.setDisabled(False) # Ensure it's enabled
             self.share_button.setToolTip("Stop Sharing")
+            # Ensure button is checked (in case this is the first notification)
+            self.share_button.blockSignals(True)
+            self.share_button.setChecked(True)
+            self.share_button.blockSignals(False)
 
     @Slot()
     def stop_presenting(self):
@@ -1372,8 +1440,14 @@ class MainConferencePage(QWidget):
         
         self.share_button.setDisabled(False)
         self.share_button.setToolTip("Share Screen")
-        if self.share_button.isChecked():
-            self.share_button.setChecked(False)
+
+        # --- FIX ---
+        # Block signals to prevent the 'toggled' signal from
+        # re-firing the 'on_share_screen_toggled' slot.
+        self.share_button.blockSignals(True)
+        self.share_button.setChecked(False)
+        self.share_button.blockSignals(False)
+        # --- END FIX ---
 
     @Slot(str)
     def update_screen_share_image(self, base64_data):
@@ -1425,18 +1499,47 @@ class MainConferencePage(QWidget):
     def add_video_widget(self, session_id, username):
         """Adds a new video widget to the grid for a new user."""
         if session_id in self.user_video_widgets:
-            return # Already exists
-            
+            return  # Already exists
+
         log.info(f"Adding video widget for {username} (ID: {session_id})")
         widget = self.create_video_placeholder(username)
         self.user_video_widgets[session_id] = widget
-        
-        # Add to grid
-        # FIX: Corrected grid logic
-        count = len(self.user_video_widgets) # 0-based index of new widget
-        row = (count // 2) + 1 # Start on row 1 (0 is for local)
-        col = count % 2
+
+        # --- FIX: Proper horizontal layout ---
+        count = len(self.user_video_widgets)
+        cols = 2  # Number of columns (you + 1 remote, adjust as needed)
+        row = (count - 1) // cols  # No +1 offset
+        col = (count - 1) % cols + 1  # +1 to skip local video column (col=0)
         self.video_grid_layout.addWidget(widget, row, col)
+
+        # Optional: make all video widgets expand evenly
+        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    @Slot()
+    def request_file_download(self):
+        """
+        Triggered when user double-clicks a file in the list.
+        Sends FILE_DOWNLOAD_START_REQUEST to the server.
+        """
+        selected_item = self.file_list_widget.currentItem()
+        if not selected_item:
+            QMessageBox.warning(self, "No File Selected", "Please select a file to download.")
+            return
+
+        file_id = selected_item.data(Qt.UserRole)
+        if not file_id:
+            QMessageBox.warning(self, "Invalid Selection", "The selected file has no ID.")
+            return
+
+        main_window = self.window()  # QMainWindow that owns the network_client
+        if hasattr(main_window, "network_client"):
+            main_window.network_client.post_message(
+                MessageType.FILE_DOWNLOAD_START_REQUEST,
+                {"file_id": file_id}
+            )
+            QMessageBox.information(self, "Download Requested", "Waiting for server approval...")
+        else:
+            QMessageBox.warning(self, "Error", "Network client not found.")
 
     def remove_video_widget(self, session_id):
         """Removes a video widget when a user leaves and re-grids the others."""
@@ -1455,8 +1558,10 @@ class MainConferencePage(QWidget):
             i = 0
             for session_id_key, widget_item in self.user_video_widgets.items():
                 count = i # 0-based index
-                row = (count // 2) + 1 # Start on row 1 (row 0 is for local video)
-                col = count % 2
+                cols = 2
+                row = count // cols
+                col = (count % cols) + 1  # skip col 0 (local video)
+                self.video_grid_layout.addWidget(widget_item, row, col)
                 self.video_grid_layout.addWidget(widget_item, row, col)
                 i += 1
 
@@ -1520,36 +1625,16 @@ class MainWindow(QMainWindow):
         self.known_users = {} # {session_id: username}
         self.known_files = {} # {file_id: {filename, ...}}
         
-        # --- Connect Model Signals to Controller Slots ---
-        # self.network_client.connection_status.connect(self.on_connection_status)
-        # self.network_client.authentication_success.connect(self.on_auth_success)
-        # self.network_client.authentication_failure.connect(self.on_auth_failure)
-        
-        # self.network_client.message_received.connect(self.conference_page.add_chat_message)
-        # self.network_client.presence_update.connect(self.on_presence_update)
-        
-        # self.network_client.screen_share_started.connect(self.conference_page.set_presenter)
-        # self.network_client.screen_share_stopped.connect(self.conference_page.stop_presenting)
-        # self.network_client.screen_share_data_received.connect(self.conference_page.update_screen_share_image)
-        
-        # self.network_client.file_notify_received.connect(self.on_file_notify)
-        # self.network_client.file_upload_approved.connect(self.on_file_upload_approved)
-        # self.network_client.file_download_approved.connect(self.on_file_download_approved)
-
         # --- Connect View Signals to Controller Slots ---
         self.login_page.login_attempt.connect(self.on_login_attempt)
         
         self.conference_page.send_message.connect(self.on_send_chat_message)
         self.conference_page.share_screen_toggled.connect(self.on_share_screen_toggled)
         self.conference_page.upload_file_requested.connect(self.on_upload_file)
-        self.conference_page.download_file_requested.connect(self.on_download_file)
         self.conference_page.hang_up_requested.connect(self.close) # Main window's close
         
         self.conference_page.video_toggled.connect(self.on_video_toggled)
         self.conference_page.mic_toggled.connect(self.on_mic_toggled)
-
-        # Start the network thread
-        # self.network_client.start()
         
     # --- Controller Slots for Model Signals ---
     
@@ -1615,6 +1700,50 @@ class MainWindow(QMainWindow):
 
         # 5. Store the new map for the next comparison
         self.known_users = new_known_users
+
+    # ---
+    # --- FIX 2: ADDED NEW CONTROLLER SLOTS
+    # ---
+    @Slot(str)
+    def on_screen_share_started(self, username):
+        """
+        Called when the server broadcasts that screen sharing has started.
+        This is the single source of truth for the UI.
+        """
+        # Check if *we* are the one presenting
+        is_me = (self.login_payload.get('username') == username)
+        
+        if is_me:
+            log.info("Server confirmed: We are now presenting.")
+            # We are the presenter. Start the capture thread.
+            if not self.screen_capture_thread:
+                self.screen_capture_thread = ScreenCaptureThread()
+                self.screen_capture_thread.frame_ready.connect(self.on_screen_frame_ready)
+                self.screen_capture_thread.start()
+            self.conference_page.add_chat_message("System", "You started sharing your screen.")
+            self.conference_page.set_presenter(username, is_me=True)
+        
+        else:
+            # Someone else is presenting
+            log.info(f"Receiving screen share from {username}.")
+            self.conference_page.set_presenter(username, is_me=False)
+
+    @Slot()
+    def stop_presenting_all(self):
+        """
+        Called when server broadcasts that screen sharing has stopped.
+        This is the single source of truth for all clients.
+        """
+        log.info("Server confirmed: Screen share has stopped.")
+        # Stop our capture thread if it's running
+        if self.screen_capture_thread:
+            self.screen_capture_thread.stop()
+            self.screen_capture_thread = None
+            self.conference_page.add_chat_message("System", "You stopped sharing your screen.")
+
+        # Tell the View to reset itself
+        self.conference_page.stop_presenting()
+
         
     @Slot(str, str, int, str)
     def on_file_notify(self, file_id, filename, size, uploader_name):
@@ -1622,6 +1751,17 @@ class MainWindow(QMainWindow):
         if file_id not in self.known_files:
             self.known_files[file_id] = {'filename': filename, 'size': size}
             self.conference_page.add_file_to_list(file_id, filename, size, uploader_name)
+    @Slot(str)
+    def on_download_file_requested(self, file_id):
+        """
+        Handles download requests emitted from MainConferencePage.
+        Sends FILE_DOWNLOAD_START_REQUEST to the server.
+        """
+        log.info(f"Sending download request for file_id={file_id}")
+        self.network_client.post_message(
+            MessageType.FILE_DOWNLOAD_START_REQUEST,
+            {"file_id": file_id}
+        )
 
     @Slot(str, str)
     def on_file_upload_approved(self, file_id, filename):
@@ -1642,6 +1782,7 @@ class MainWindow(QMainWindow):
             # This file might also be known from a broadcast, so check first
             self.known_files[file_id] = {}
         self.known_files[file_id]['local_path'] = filepath
+        self.known_files[file_id]['filename'] = filename
 
         # 3. Clean up the temporary entry
         del self.known_files[temp_file_key]
@@ -1659,28 +1800,53 @@ class MainWindow(QMainWindow):
         self.file_transfer_threads[file_id] = thread
         log.info(f"Starting UPLOAD thread for file_id {file_id} to {self.server_host}:{TCP_FILE_PORT}") # <-- ADD THIS
         thread.start()
+    @Slot(str, str, int, str)
+    def on_file_notify(self, file_id, filename, size, uploader_name):
+        """
+        Called when the server broadcasts that a new file is available.
+        Updates the file list widget in the UI.
+        """
+        log.info(f"New file available: {filename} ({size} bytes) from {uploader_name}")
+
+        # Create display text for the list
+        display_text = f"{filename} ({size/1024:.1f} KB) - by {uploader_name}"
+
+        # Create list item and store file_id for reference
+        item = QListWidgetItem(display_text)
+        item.setData(Qt.UserRole, file_id)
+
+        # Add to the file list widget on the conference page
+        try:
+            self.conference_page.file_list_widget.addItem(item)
+        except AttributeError:
+            log.warning("File list widget not found in conference_page.")
+
         
         
     @Slot(str, str)
     def on_file_download_approved(self, file_id, filename):
-        """Server confirmed our download. Start the download thread."""
-        local_save_path = self.known_files[file_id].get('local_save_path')
-        if not local_save_path:
-            log.error(f"Cannot start download for {file_id}, save path unknown.")
+        """
+        Called when the server approves a file download.
+        Starts a FileTransferThread to download the file.
+        """
+        log.info(f"Server approved download for {filename} ({file_id})")
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "Save File As", filename, "All Files (*)"
+        )
+        if not save_path:
+            log.info("User cancelled file download.")
             return
-            
-        log.info(f"Server approved download for {file_id}. Starting transfer...")
-        self.status_progress.setValue(0)
-        self.status_progress.show()
-        
-        thread = FileTransferThread("DOWNLOAD", self.server_host, TCP_FILE_PORT, file_id, local_save_path)
-        thread.transfer_complete.connect(self.on_transfer_complete)
-        thread.transfer_error.connect(self.on_transfer_error)
-        thread.transfer_progress.connect(self.status_progress.setValue)
-        
-        self.file_transfer_threads[file_id] = thread
-        log.info(f"Starting DOWNLOAD thread for file_id {file_id} from {self.server_host}:{TCP_FILE_PORT}")
-        thread.start()
+
+        self.file_transfer_thread = FileTransferThread(
+            "DOWNLOAD", self.server_host, TCP_FILE_PORT, file_id, save_path
+        )
+        self.file_transfer_thread.transfer_progress.connect(self.on_file_transfer_progress)
+        self.file_transfer_thread.transfer_complete.connect(self.on_file_transfer_complete)
+        self.file_transfer_thread.transfer_error.connect(self.on_file_transfer_error)
+        self.file_transfer_thread.start()
+
+        QMessageBox.information(self, "Download Started", f"Downloading {filename}...")
 
     # --- Controller Slots for View Signals ---
     
@@ -1729,15 +1895,17 @@ class MainWindow(QMainWindow):
         self.network_client.message_received.connect(self.conference_page.add_chat_message)
         self.network_client.presence_update.connect(self.on_presence_update)
 
-        self.network_client.screen_share_started.connect(self.conference_page.set_presenter)
-        self.network_client.screen_share_stopped.connect(self.conference_page.stop_presenting)
+        # ---
+        # --- FIX 3: RE-ROUTED SCREEN SHARE SIGNALS
+        # ---
+        self.network_client.screen_share_started.connect(self.on_screen_share_started)
+        self.network_client.screen_share_stopped.connect(self.stop_presenting_all)
         self.network_client.screen_share_data_received.connect(self.conference_page.update_screen_share_image)
 
         self.network_client.file_notify_received.connect(self.on_file_notify)
         self.network_client.file_upload_approved.connect(self.on_file_upload_approved)
         self.network_client.file_download_approved.connect(self.on_file_download_approved)
-
-        # 2. Connect ALL signals again (required for new instance)
+        self.conference_page.download_file_requested.connect(self.on_download_file_requested)
 
 
         # 3. Add temporary signal to send login *after* connection established
@@ -1783,33 +1951,31 @@ class MainWindow(QMainWindow):
         self.network_client.post_message(MessageType.SEND_TEXT_MESSAGE, payload)
         self.conference_page.add_chat_message("You", text)
 
+    # ---
+    # --- FIX 4: REPLACED on_share_screen_toggled
+    # ---
     @Slot(bool)
     def on_share_screen_toggled(self, checked):
         """User clicked the 'Share Screen' button."""
         if not mss:
             self.conference_page.add_chat_message("System", "Screen sharing libraries not found.")
+            # Uncheck the button immediately if libraries are missing
+            self.conference_page.share_button.blockSignals(True)
+            self.conference_page.share_button.setChecked(False)
+            self.conference_page.share_button.blockSignals(False)
             return
             
         if checked:
+            # ONLY send the request. The server's reply will start the thread
+            # and update the UI for everyone.
             log.info("Requesting to start screen share...")
             self.network_client.post_message(MessageType.SCREEN_SHARE_START_REQUEST, {})
-            self.conference_page.set_presenter("You (Presenting)")
-            
-            # Start the capture thread
-            self.screen_capture_thread = ScreenCaptureThread()
-            self.screen_capture_thread.frame_ready.connect(self.on_screen_frame_ready)
-            self.screen_capture_thread.start()
-            self.conference_page.add_chat_message("System", "You started sharing your screen.")
             
         else:
+            # ONLY send the request. The server's reply will stop the thread
+            # and update the UI for everyone.
             log.info("Requesting to stop screen share...")
-            if self.screen_capture_thread:
-                self.screen_capture_thread.stop()
-                self.screen_capture_thread = None
-            
             self.network_client.post_message(MessageType.SCREEN_SHARE_STOP_REQUEST, {})
-            self.conference_page.add_chat_message("System", "You stopped sharing your screen.")
-            # UI will be updated when server confirms with NOTIFY_SCREEN_SHARE_STOPPED
             
     @Slot(str)
     def on_screen_frame_ready(self, base64_data):
@@ -1840,29 +2006,19 @@ class MainWindow(QMainWindow):
             self.conference_page.add_chat_message("System", f"Notifying server about '{filename}'...")
 
     @Slot(str)
-    def on_download_file(self, file_id):
-        """User double-clicked a file. Show 'Save As' dialog."""
-        if file_id not in self.known_files:
-            log.error(f"Unknown file_id {file_id} requested for download.")
-            return
-            
-        filename = self.known_files[file_id]['filename']
-        
-        # FIX: Correctly get save path *before* sending request
-        save_path, _ = QFileDialog.getSaveFileName(self, "Save File As...", filename)
-        
-        if save_path:
-            # Store the path
-            self.known_files[file_id]['local_save_path'] = save_path
-            
-            # Now, tell the server we want this file
-            payload = {'file_id': file_id}
-            self.network_client.post_message(MessageType.FILE_DOWNLOAD_REQUEST, payload)
-            self.conference_page.add_chat_message("System", f"Requesting to download '{filename}'...")
-        else:
-            log.info("File download cancelled by user.")
+    def on_download_file_requested(self, file_id):
+        """
+        Handles download requests emitted from MainConferencePage.
+        Sends FILE_DOWNLOAD_START_REQUEST to the server.
+        """
+        log.info(f"Sending download request for file_id={file_id}")
+        self.network_client.post_message(
+            MessageType.FILE_DOWNLOAD_START_REQUEST,
+            {"file_id": file_id}
+        )
+    
 
-    # --- Media Thread Management ---
+        # --- Media Thread Management ---
     def start_media_players(self):
         """Start the UDP listeners for audio and video."""
         if pyaudio and np:
@@ -1955,10 +2111,13 @@ class MainWindow(QMainWindow):
         
     # --- File Transfer Callbacks ---
     @Slot(str)
-    def on_transfer_complete(self, file_id):
+    def on_transfer_complete(self, file_id,mode):
         log.info(f"File transfer complete for {file_id}")
         self.status_progress.hide()
-        self.status_bar.showMessage(f"File transfer '{self.known_files[file_id]['filename']}' complete.", 5000)
+        if file_id in self.known_files:
+            self.status_bar.showMessage(f"File transfer '{self.known_files[file_id]['filename']}' complete.", 5000)
+        else:
+            self.status_bar.showMessage(f"File transfer complete.", 5000)
         self.cleanup_file_thread(file_id)
 
     @Slot(str, str)
@@ -1973,6 +2132,30 @@ class MainWindow(QMainWindow):
             self.file_transfer_threads[file_id].quit() # Stop thread
             self.file_transfer_threads[file_id].wait() # Wait for it
             del self.file_transfer_threads[file_id]
+
+    # --- Utility ---
+    
+    @Slot(int)
+    def on_file_transfer_progress(self, percentage):
+        """Updates the status bar progress."""
+        self.status_progress.setValue(percentage)
+        self.status_progress.setFormat(f"Downloading... {percentage}%")
+        if not self.status_progress.isVisible():
+            self.status_progress.show()
+
+    @Slot(str)
+    def on_file_transfer_complete(self, file_id):
+        """Hides progress bar and shows success message."""
+        self.status_progress.hide()
+        self.status_bar.showMessage("File download complete.", 5000)
+        self.cleanup_file_thread(file_id) # Clean up the download thread
+
+    @Slot(str, str)
+    def on_file_transfer_error(self, file_id, error_message):
+        """Hides progress bar and shows error message."""
+        self.status_progress.hide()
+        QMessageBox.warning(self, "Download Error", f"Failed to download file: {error_message}")
+        self.cleanup_file_thread(file_id) # Clean up the download thread
 
     def stop_all_threads(self):
         """Gracefully stop all running threads before exit."""
