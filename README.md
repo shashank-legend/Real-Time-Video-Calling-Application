@@ -1,75 +1,169 @@
-# Real-Time Video Calling Application (LAN-Based)
+<div align="center">
 
-A comprehensive, multi-module Local Area Network (LAN) communication suite built using Python and PySide6 (Qt). This application supports real-time video conferencing, audio calling, screen sharing, file transfer, and group text chat.
+# 🌐 LANverse
 
-## Features (5 Core Modules)
+### LAN-Based All-in-One Collaboration Suite
 
-1. **Video Conferencing (Module 1 - UDP)**
-   - Real-time video streaming using OpenCV.
-   - Low-latency UDP transmission.
-   - Scalable Forwarding Unit (SFU) architecture to broadcast to multiple users.
+**Video calls · Audio conferencing · Screen sharing · Group chat · File sharing** — all on your local network. No internet or cloud account needed.
 
-2. **Audio Conferencing (Module 2 - UDP)**
-   - Real-time audio capture and playback using PyAudio and NumPy.
-   - Server-side audio mixing (N-1 custom mix) to prevent echo.
-   - Independent UDP channel for low latency.
+![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
+![PySide6](https://img.shields.io/badge/GUI-PySide6%20(Qt)-41CD52?logo=qt&logoColor=white)
+![asyncio](https://img.shields.io/badge/Server-asyncio-informational)
+![Protocols](https://img.shields.io/badge/Transport-TCP%20%2B%20UDP-orange)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 
-3. **Screen Sharing (Module 3 - TCP)**
-   - High-performance screen capture using `mss`.
-   - Compression via Pillow (PIL) and Base64 encoding.
-   - Synchronized viewing for all participants over a TCP stream.
+</div>
 
-4. **Group Text Chat & Control (Module 4 - TCP)**
-   - Asynchronous command handling and user presence management.
-   - Group text chat over a reliable TCP socket.
-   - Centralized authentication and state tracking.
+---
 
-5. **File Sharing (Module 5 - TCP)**
-   - Dedicated high-speed TCP file server.
-   - Supports concurrent uploads and downloads.
-   - Progress bar tracking and secure file handling.
+## ✨ Why LANverse?
 
-## Requirements
+Most collaboration tools send every frame and message through servers on the internet. LANverse keeps it all **inside your LAN**: one machine runs the server and everyone else on the network connects to it. That gives you:
 
-The project uses Python 3. Ensure you have the following libraries installed:
+- ⚡ **Low latency.** Media travels over raw UDP on the local network.
+- 🔒 **Data stays local.** Nothing leaves your network.
+- 📴 **Works offline.** Labs, classrooms, offices and hostels with no internet access still work.
+- 🧩 **One window for everything.** Video, audio, screen, chat and files in a single app.
 
-```bash
-pip install PySide6 numpy mss pillow pyaudio opencv-python
+---
+
+## 🧱 The 5 Modules
+
+| # | Module | Transport | Highlights |
+|---|--------|-----------|------------|
+| 1 | 🎥 **Video Conferencing** | UDP `:5003` | OpenCV capture, low-latency streaming, SFU-style forwarding to all participants |
+| 2 | 🎙️ **Audio Conferencing** | UDP `:5002` | PyAudio + NumPy, server-side **N-1 mixing** so you never hear your own echo |
+| 3 | 🖥️ **Screen Sharing** | TCP `:5000` | `mss` capture, Pillow compression, single-presenter control |
+| 4 | 💬 **Group Chat & Control** | TCP `:5000` | Login, presence, user list, real-time group chat |
+| 5 | 📁 **File Sharing** | TCP `:5001` | Dedicated file server, concurrent uploads/downloads, progress bars |
+
+---
+
+## 🏗️ Architecture
+
+```
+                         ┌──────────────────────────────────────┐
+                         │          LANverse Server             │
+                         │        (server.py · asyncio)         │
+                         │                                      │
+   ┌──────────┐          │  TCP 5000  Command / Chat / Screen   │          ┌──────────┐
+   │ Client A │◄────────►│  TCP 5001  File Transfer             │◄────────►│ Client B │
+   └──────────┘          │  UDP 5002  Audio Mixer (N-1)         │          └──────────┘
+                         │  UDP 5003  Video Forwarder (SFU)     │
+                         └──────────────────┬───────────────────┘
+                                            │
+                                      ┌─────▼────┐
+                                      │ Client C │
+                                      └──────────┘
 ```
 
-*Note: PyAudio requires system audio libraries. On macOS, you may need to install `portaudio` using Homebrew (`brew install portaudio`) before installing PyAudio.*
+- **Custom binary protocol.** Each TCP message has a fixed header `!IHHQI` (magic number, version, message type, session ID, payload length) followed by a JSON payload. UDP media packets carry an 8-byte session ID prefix.
+- **Async server.** `server.py` runs four `asyncio` servers in one background thread, so many clients are handled without a thread per connection.
+- **Multi-threaded client.** `client.py` runs capture, playback and network I/O in separate `QThread`s, which keeps the PySide6 UI responsive.
 
-## Project Structure
+---
 
-- `server.py`: The backend application. Runs four independent asynchronous servers (TCP Command, TCP File, UDP Audio, UDP Video) and features a PySide6 GUI to monitor connected users and logs.
-- `client.py`: The frontend application. Features a modern dark-themed single-window GUI. Manages multiple background threads for seamless concurrent execution of all media and data modules.
-- `uploads/`: Directory where shared files are stored on the server.
-- `proofs/`: Miscellaneous project resources or test artifacts.
+## 📸 Screenshots
 
-## Usage
+| Login | Video call (3 users) |
+|:---:|:---:|
+| ![Login](proofs/login%20page.jpeg) | ![3 users](proofs/3%20users%20.png) |
+| **Screen sharing** | **Group chat** |
+| ![Screen share](proofs/screen%20sharing.png) | ![Chat](proofs/chat.png) |
+| **File sharing** | **Server dashboard** |
+| ![File sharing](proofs/file%20sharing.png) | ![Server](proofs/server.jpeg) |
 
-### 1. Start the Server
-Run the server script on a machine that will act as the host within the LAN.
+🔊 There is an audio demo in [`proofs/audio_check.mp4`](proofs/audio_check.mp4).
+
+---
+
+## 🚀 Getting Started
+
+### 1. Install dependencies
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+> **macOS:** PyAudio needs PortAudio. Run `brew install portaudio` first.
+> **Linux:** `sudo apt install portaudio19-dev python3-dev`
+
+### 2. Start the server (on one machine)
 
 ```bash
 python server.py
 ```
-- Select the appropriate LAN IP from the dropdown and click **Start Server**.
 
-### 2. Start the Client
-Run the client script on one or more machines within the same LAN.
+The server finds its LAN IP and starts all four services automatically. The dashboard shows the IP it bound to, the connected users and live logs.
+
+To choose the IP yourself (useful on machines with Wi-Fi, Ethernet and VPN interfaces at once):
 
 ```bash
-python client.py
+python server.py --host 192.168.1.10
+# or
+LANVERSE_BIND_IP=192.168.1.10 python server.py
 ```
-- The client connects to `172.17.99.41` by default. If your server is hosted on a different IP, ensure you update the `HOST` variable in `client.py` or use the UI if applicable.
-- Login with a username and password (dummy authentication allows any unique username).
 
-## Architecture Details
+### 3. Start a client (on every participant's machine)
 
-- **Protocol**: The application uses a custom binary protocol with a fixed-size header (Magic Number, Version, Type, Session ID, Payload Length) followed by JSON payloads for control/chat over TCP.
-- **Async I/O**: `server.py` relies heavily on `asyncio` to manage thousands of concurrent connections effortlessly without heavy multithreading.
-- **Client Threading**: `client.py` isolates resource-heavy tasks (screen capture, video playback, network I/O) into distinct `QThread` components to keep the PySide6 UI extremely responsive.
+```bash
+python client.py --host 192.168.1.10
+# or
+LANVERSE_HOST=192.168.1.10 python client.py
+```
 
-## Disclaimer
-This project is designed for LAN usage. Features like raw UDP audio/video and custom TCP screen sharing do not currently incorporate DTLS/SRTP encryption or advanced NAT traversal (STUN/TURN) required for secure, production-grade Internet deployment.
+The login screen is pre-filled with that IP. You can also type it there. Enter any unique username and a password to join.
+
+### 4. Allow the ports through your firewall
+
+| Port | Protocol | Purpose |
+|------|----------|---------|
+| 5000 | TCP | Commands, chat, screen sharing |
+| 5001 | TCP | File transfer |
+| 5002 | UDP | Audio |
+| 5003 | UDP | Video |
+
+---
+
+## 📂 Project Structure
+
+```
+LANverse/
+├── server.py          # asyncio server: 4 services + PySide6 monitoring dashboard
+├── client.py          # PySide6 client: all 5 modules in one window
+├── requirements.txt   # Python dependencies
+├── proofs/            # Screenshots & demo recordings
+└── uploads/           # Files shared during sessions (created at runtime, git-ignored)
+```
+
+---
+
+## 🛠️ Tech Stack
+
+**Language:** Python 3 · **GUI:** PySide6 (Qt 6) · **Networking:** `asyncio`, `socket`, TCP + UDP · **Media:** OpenCV, PyAudio, NumPy, mss, Pillow
+
+---
+
+## 🗺️ Roadmap
+
+- [ ] Encrypted media (DTLS/SRTP) and TLS for control traffic
+- [ ] Real authentication backed by a user store
+- [ ] Private 1:1 chat and chat history
+- [ ] Recording of meetings
+- [ ] Automatic server discovery on the LAN (mDNS / UDP broadcast)
+
+---
+
+## ⚠️ Disclaimer
+
+LANverse is built for **trusted local networks**. Audio/video travel as raw UDP and control traffic is unencrypted. There is no NAT traversal (STUN/TURN) either, so it is not meant for deployment over the public internet.
+
+---
+
+<div align="center">
+
+Built as a Computer Networks project · Made with ❤️ by [shashank-legend](https://github.com/shashank-legend)
+
+</div>

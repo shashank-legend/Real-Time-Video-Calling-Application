@@ -1,5 +1,5 @@
 """
-LAN-Based Communication Server (Complete - All 5 Modules)
+LANverse Server - LAN-Based All-in-One Collaboration Suite (All 5 Modules)
 
 This server application implements the backend for a multi-user communication
 suite operating exclusively over a LAN. It handles:
@@ -151,7 +151,7 @@ class ServerWindow(QMainWindow):
         self.server_state = None
         self.server_thread = None
         
-        self.setWindowTitle("LAN Communication Server (Not Started)")
+        self.setWindowTitle("LANverse Server (Not Started)")
         self.setGeometry(100, 100, 800, 600)
 
         # Apply dark mode stylesheet
@@ -294,7 +294,7 @@ class ServerWindow(QMainWindow):
         self.start_button.setText("Server Running")
         
         # Update window title
-        self.setWindowTitle(f"LAN Communication Server (Listening on {selected_ip})")
+        self.setWindowTitle(f"LANverse Server (Listening on {selected_ip})")
         
         # Create and start the server thread
         self.server_thread = AsyncioServerThread(self.server_state, selected_ip)
@@ -1303,7 +1303,13 @@ def main():
     app = QApplication(sys.argv)
    
     # --- DYNAMIC IP LOGIC (as requested) ---
-    HOST_IP = get_dynamic_ip()
+    # Bind IP: --host <ip> CLI arg > LANVERSE_BIND_IP env var > auto-detected LAN IP
+    HOST_IP = None
+    if "--host" in sys.argv:
+        idx = sys.argv.index("--host")
+        if idx + 1 < len(sys.argv):
+            HOST_IP = sys.argv[idx + 1]
+    HOST_IP = HOST_IP or os.environ.get("LANVERSE_BIND_IP") or get_dynamic_ip()
     log.info(f"Attempting to bind server to dynamically found IP: {HOST_IP}")
     # ---
 
@@ -1319,7 +1325,7 @@ def main():
     # we are starting the server automatically.
    
     # 1. Update window title to show what's happening
-    window.setWindowTitle(f"LAN Communication Server (Auto-binding to {HOST_IP})")
+    window.setWindowTitle(f"LANverse Server (Auto-binding to {HOST_IP})")
     
     # 2. Disable the IP selection UI as it's not used
     window.ip_combo.setEnabled(False)

@@ -1,5 +1,5 @@
 """
-LAN-Based Communication Client (Complete - All 5 Modules)
+LANverse Client - LAN-Based All-in-One Collaboration Suite (All 5 Modules)
 
 This client application implements the frontend for a multi-user communication
 suite. It connects to the server and handles:
@@ -84,7 +84,18 @@ except ImportError:
 
 
 # --- Protocol Constants (must match server.py) ---
-HOST = '172.17.99.41'  # Connect to localhost by default. CHANGE TO SERVER'S LAN IP
+APP_NAME = "LANverse"
+APP_TAGLINE = "LAN-Based All-in-One Collaboration Suite"
+
+def _resolve_default_host():
+    """Default server IP: --host <ip> CLI arg > LANVERSE_HOST env var > 127.0.0.1."""
+    if "--host" in sys.argv:
+        idx = sys.argv.index("--host")
+        if idx + 1 < len(sys.argv):
+            return sys.argv[idx + 1]
+    return os.environ.get("LANVERSE_HOST", "127.0.0.1")
+
+HOST = _resolve_default_host()  # Pre-filled in the login screen; can be edited there
 TCP_COMMAND_PORT = 5000
 TCP_FILE_PORT = 5001
 UDP_AUDIO_PORT = 5002  # Server's audio port
@@ -1576,7 +1587,7 @@ class MainWindow(QMainWindow):
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.setWindowTitle("LAN-Based Communication Client")
+        self.setWindowTitle(f"{APP_NAME} - {APP_TAGLINE}")
         self.setGeometry(100, 100, 1200, 800)
         
         self.app.setStyleSheet(MODERN_STYLE_SHEET)
